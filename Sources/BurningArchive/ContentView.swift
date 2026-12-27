@@ -19,6 +19,9 @@ struct ContentView: View {
         }
         .frame(minWidth: 560, minHeight: 480)
         .task { await model.refreshAll() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            model.giveDiscBack()
+        }
         .alert("Burn to disc?", isPresented: $ui.confirmBurn) {
             Button("Burn", role: .destructive) { Task { await model.burn() } }
             Button("Cancel", role: .cancel) {}
@@ -57,7 +60,7 @@ struct ContentView: View {
                     ForEach(model.drives) { d in Text(d.displayName).tag(Optional(d.dev)) }
                 }
                 .frame(maxWidth: 380)
-                .onChange(of: model.selectedDev) { Task { await model.readMedia() } }
+                .onChange(of: model.selectedDev) { Task { await model.driveSelectionChanged() } }
                 Button {
                     Task { await model.refreshAll() }
                 } label: { Image(systemName: "arrow.clockwise") }

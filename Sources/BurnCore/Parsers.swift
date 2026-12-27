@@ -11,6 +11,12 @@ public struct Drive: Hashable, Identifiable, Sendable {
 
 public enum DiskStatus: String, Sendable {
     case empty, incomplete, complete, unknown
+
+    /// cdrecord 3.02 prints "incomplete/appendable"; other builds print just "incomplete".
+    public init(cdrecord value: String) {
+        let word = value.lowercased().prefix { $0.isLetter }
+        self = DiskStatus(rawValue: String(word)) ?? .unknown
+    }
 }
 
 public struct MediaInfo: Equatable, Sendable {
@@ -51,7 +57,7 @@ public enum Parsers {
             let value = trim(String(line[line.index(after: colon)...]))
             switch key {
             case "mounted media type": info.mediaType = value; found = true
-            case "disk status": info.diskStatus = DiskStatus(rawValue: value) ?? .unknown; found = true
+            case "disk status": info.diskStatus = DiskStatus(cdrecord: value); found = true
             case "session status": info.sessionStatus = value
             case "number of sessions": info.sessions = Int(value) ?? 0
             case "next writable address": info.nextWritable = Int64(value) ?? 0
@@ -114,6 +120,11 @@ public enum Parsers {
         let re = try! NSRegularExpression(
             pattern: #"^(/dev/disk\d+)(?:s\d+)?\s+on\s+.*\((?:cd9660|udf)\b"#, options: .anchorsMatchLines)
         return Array(Set(matches(re, in: text).map { $0[1] })).sorted()
+    }
+
+    /// Another process (usually macOS mounting the disc) had the drive when a tool tried to open it.
+    public static func isDriveBusy(_ text: String) -> Bool {
+        text.localizedCaseInsensitiveContains("unable to get exclusive access")
     }
 
     // MARK: helpers
