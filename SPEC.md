@@ -53,6 +53,10 @@ Audio/video discs, erasing BD-RE, ISO image burning, UDF, disc copy, verify-afte
         the drive. So growisofs starts only once mkisofs emits its first byte (mkisofs closes the
         drive before writing output). The disc is unmounted again first, because macOS remounts it
         whenever a tool releases the drive.
+        While the app uses the drive, `DiscHold` declines macOS's automatic mounts of optical media
+        (DiskArbitration mount approval), since a remount makes the next tool fail to get exclusive access.
+        Releasing the drive also makes `/dev/diskN` vanish for a second or so, so growisofs starts
+        only once the node is back.
         "Eject when done" → `diskutil eject diskN`.
       - Close disc, or CD media: `mkisofs <opts> | cdrecord dev=<d> -v gracetime=2 fs=64m driveropts=burnfree -data tsize=Ns [-eject] -`
    5. Re-read media info, clear list on success.
@@ -85,6 +89,7 @@ Not sandboxed (must exec Homebrew binaries and talk to the drive).
 | `BurnCore/Parsers.swift` | scanbus / minfo / msinfo / progress parsers, graft escaping |
 | `BurnCore/Commands.swift` | builds mkisofs / cdrecord argument lists |
 | `BurningArchive/BurnModel.swift` | `@MainActor ObservableObject`, orchestration, pipeline |
+| `BurningArchive/DiscHold.swift` | keeps macOS from remounting the disc while the drive is in use |
 | `BurningArchive/ContentView.swift` | UI |
 | `BurningArchive/App.swift` | `@main` |
 | `Tests/BurnCoreTests` | parser + command-builder tests using real captured output |

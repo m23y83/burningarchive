@@ -144,3 +144,36 @@ Remaining writable size:            48876544
     """
     #expect(Parsers.drutilBSDName(status) == "disk6")
 }
+
+/// Real `cdrecord -minfo` output (cdrtools 3.02a09, PIONEER BDR-UD04, BD-R with one session).
+private let minfoPioneerAppendable = """
+Mounted media type:       BD-R sequential recording
+disk status:              incomplete/appendable
+session status:           empty
+number of sessions:       2
+
+Track  Sess Type   Start Addr End Addr   Size
+==============================================
+    1     1 Data   0          2424991    2424992
+    2     2 Blank  2424992    12219391   9794400
+
+Last session start address:         0
+Last session leadout start address: 2424992
+Next writable address:              2424992
+Remaining writable size:            9794400
+"""
+
+@Test func parsesIncompleteAppendableStatus() throws {
+    let m = try #require(Parsers.minfo(minfoPioneerAppendable))
+    #expect(m.diskStatus == .incomplete)
+    #expect(m.isAppendable)
+    #expect(m.sessions == 2)
+    #expect(m.remaining == 9794400)
+    #expect(DiskStatus(cdrecord: "complete") == .complete)
+    #expect(DiskStatus(cdrecord: "illegal") == .unknown)
+}
+
+@Test func detectsBusyDrive() {
+    #expect(Parsers.isDriveBusy("cdrecord: No such file or directory. Unable to get exclusive access to device. Cannot open"))
+    #expect(!Parsers.isDriveBusy(minfoPioneerAppendable))
+}

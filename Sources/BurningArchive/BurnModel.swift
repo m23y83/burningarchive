@@ -43,6 +43,8 @@ final class BurnModel: ObservableObject {
     @Published var busy = false
     @Published var notice: String? = nil
 
+    private let hold = DiscHold()
+    private var unmountedDisk: String? = nil     // disc we took from Finder; given back on quit
     private var running: [Process] = []
     private var cancelRequested = false
     // growisofs reports absolute disc offsets; progress is measured from where this session starts.
@@ -86,7 +88,8 @@ final class BurnModel: ObservableObject {
     func refreshAll() async {
         guard let cdrecord = cdrecordPath else { media = .unknown; return }
         busy = true
-        defer { busy = false }
+        hold.begin()
+        defer { busy = false; hold.end() }
         do {
             let r = try await runProcess(cdrecord, ["-scanbus"])
             drives = Parsers.scanbus(r.combined)
@@ -106,11 +109,34 @@ final class BurnModel: ObservableObject {
         await readMedia()
     }
 
+    /// The user picked another drive. Ignored during a refresh, which sets the selection itself and
+    /// reads the disc: a second cdrecord at the same time would fight it for the drive.
+    func driveSelectionChanged() async {
+        guard !busy else { return }
+        busy = true
+        hold.begin()
+        defer { busy = false; hold.end() }
+        await readMedia()
+    }
+
+    /// Runs a read-only cdrecord command, retrying while something else briefly has the drive.
+    /// Never unmounts by itself; callers that may do so pass `unmounting: true`.
+    private func runDriveTool(_ path: String, _ args: [String], unmounting: Bool = false) async throws -> ProcessResult {
+        var r = try await runProcess(path, args)
+        for _ in 0..<6 where Parsers.isDriveBusy(r.combined) && !cancelRequested {
+            if unmounting { try await unmountOptical() }
+            else if try await !opticalMounts().isEmpty { return r }
+            try await Task.sleep(for: .seconds(1))
+            r = try await runProcess(path, args)
+        }
+        return r
+    }
+
     func readMedia() async {
         guard let cdrecord = cdrecordPath else { return }
         guard let dev = selectedDev else { media = .noDrive; return }
         do {
-            let r = try await runProcess(cdrecord, ["dev=\(dev)", "-minfo"])
+            let r = try await runDriveTool(cdrecord, ["dev=\(dev)", "-minfo"])
             if let info = Parsers.minfo(r.combined) {
                 media = .ready(info)
             } else if let mounted = try await opticalMounts().first {
@@ -129,6 +155,9 @@ final class BurnModel: ObservableObject {
 
     func unmountAndRead() async {
         busy = true
+        cancelRequested = false
+        hold.begin()
+        defer { hold.end() }
         do { try await unmountOptical() } catch { appendLog("unmount: \(error.localizedDescription)") }
         busy = false
         // Drive only becomes visible to cdrecord after the unmount, so rescan rather than just re-read.
@@ -145,7 +174,20 @@ final class BurnModel: ObservableObject {
             appendLog("$ diskutil unmountDisk \(disk)")
             let r = try await runProcess("/usr/sbin/diskutil", ["unmountDisk", disk])
             appendLog(r.combined.trimmingCharacters(in: .whitespacesAndNewlines))
+            if r.status == 0 { unmountedDisk = disk }
         }
+    }
+
+    /// On quit, hand a disc we unmounted back to macOS.
+    func giveDiscBack() {
+        hold.releaseNow()
+        guard let disk = unmountedDisk else { return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
+        p.arguments = ["mountDisk", disk]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try? p.run()
     }
 
     /// BSD name ("disk6") of the selected burner's disc, matched via drutil by vendor and model.
@@ -168,6 +210,20 @@ final class BurnModel: ObservableObject {
             }
             progressText = "Waiting for macOS to detect the disc…"
             try await Task.sleep(for: .seconds(1))
+        }
+    }
+
+    /// BSD name once the disc's device node is back for good. Releasing the drive makes macOS drop
+    /// /dev/diskN for a second or so and recreate it, possibly under another number.
+    private func settledBSDName() async throws -> String {
+        try await Task.sleep(for: .milliseconds(1500))   // let the old node disappear first
+        let deadline = Date().addingTimeInterval(30)
+        while true {
+            let name = try await opticalBSDName()
+            try await Task.sleep(for: .milliseconds(500))
+            if FileManager.default.fileExists(atPath: "/dev/r\(name)") { return name }
+            if cancelRequested { throw CancelError() }
+            guard Date() < deadline else { throw BurnError("/dev/r\(name) did not come back after reading the disc.") }
         }
     }
 
@@ -236,13 +292,14 @@ final class BurnModel: ObservableObject {
         progress = 0
         progressText = "Preparing…"
         log = ""
-        defer { busy = false }
+        hold.begin()
+        defer { busy = false; hold.end() }
 
         do {
             try await unmountOptical()
 
             // Re-read media right before burning; state may have changed.
-            let mi = try await runProcess(cdrecord, ["dev=\(dev)", "-minfo"])
+            let mi = try await runDriveTool(cdrecord, ["dev=\(dev)", "-minfo"], unmounting: true)
             guard let info = Parsers.minfo(mi.combined) else { throw BurnError("Cannot read disc:\n\(mi.combined.suffix(400))") }
             media = .ready(info)
             guard info.isAppendable else { throw BurnError("Disc is closed; no more sessions can be added.") }
@@ -252,7 +309,7 @@ final class BurnModel: ObservableObject {
             if info.diskStatus == .incomplete {
                 try await unmountOptical()
                 appendLog("$ cdrecord dev=\(dev) -msinfo")
-                let r = try await runProcess(cdrecord, ["dev=\(dev)", "-msinfo"])
+                let r = try await runDriveTool(cdrecord, ["dev=\(dev)", "-msinfo"], unmounting: true)
                 guard let ms = Parsers.msinfo(r.stdout) else { throw BurnError("cdrecord -msinfo failed:\n\(r.combined)") }
                 appendLog(ms)
                 msinfo = ms
@@ -299,7 +356,12 @@ final class BurnModel: ObservableObject {
             let totalMB = max(1, sectors * 2048 / 1_000_000)
             try await unmountOptical()
             let (mkStatus, wrStatus) = try await runPipeline(mkisofs, mkArgs, writerPath, writerArgs,
-                                                             totalMB: totalMB, waitForImage: viaGrowisofs)
+                                                             totalMB: totalMB, waitForImage: viaGrowisofs) {
+                // mkisofs has just released the drive: resolve the device node afresh.
+                let name = try await self.settledBSDName()
+                bsdName = name
+                return Commands.growisofsArgs(device: "/dev/r\(name)", msinfo: msinfo)
+            }
             if cancelRequested { throw CancelError() }
             guard wrStatus == 0 else { throw BurnError("\(writer) exited with status \(wrStatus). See log.") }
             guard mkStatus == 0 else { throw BurnError("mkisofs exited with status \(mkStatus). See log.") }
@@ -324,6 +386,7 @@ final class BurnModel: ObservableObject {
             appendLog("ERROR: \(error.localizedDescription)")
         }
         running = []
+        cancelRequested = false
 
         // Give the drive a moment to settle before asking it for the new TOC.
         try? await Task.sleep(for: .seconds(3))
@@ -342,7 +405,8 @@ final class BurnModel: ObservableObject {
     /// reads the previous session through the drive; growisofs needs the drive exclusively, and
     /// mkisofs releases it before it writes any output.
     private func runPipeline(_ mkPath: String, _ mkArgs: [String], _ wrPath: String, _ wrArgs: [String],
-                             totalMB: Int64, waitForImage: Bool) async throws -> (Int32, Int32) {
+                             totalMB: Int64, waitForImage: Bool,
+                             lateWriterArgs: () async throws -> [String]) async throws -> (Int32, Int32) {
         let mk = Process(), wr = Process()
         mk.executableURL = URL(fileURLWithPath: mkPath)
         mk.arguments = mkArgs
@@ -397,7 +461,9 @@ final class BurnModel: ObservableObject {
             else if !ready { startError = BurnError("mkisofs stopped before producing the image. See log.") }
             else {
                 do {
+                    wr.arguments = try await lateWriterArgs()
                     try await unmountOptical()
+                    if cancelRequested { throw CancelError() }
                     group.enter()
                     do { try wr.run() } catch { group.leave(); throw error }
                 } catch { startError = error }
